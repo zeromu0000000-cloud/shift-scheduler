@@ -1,0 +1,417 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>シフト自動作成</title>
+  <link rel="manifest" href="manifest.json" />
+  <meta name="theme-color" content="#1e293b" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="シフト作成" />
+  <link rel="apple-touch-icon" href="icon-192.png" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+  <style>
+    body { -webkit-tap-highlight-color: transparent; overflow-x: hidden; }
+    input[type=number]::-webkit-inner-spin-button,
+    input[type=number]::-webkit-outer-spin-button { opacity: 1; }
+  </style>
+</head>
+<body class="bg-slate-100">
+  <div id="root"></div>
+  <script>
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('./sw.js');
+    }
+  </script>
+  <script type="text/babel">
+    const { useState } = React;
+
+    const WORKING_DAYS_STANDARD = {
+      4:{work:20,publicHoliday:9,plannedVacation:1},5:{work:21,publicHoliday:9,plannedVacation:1},
+      6:{work:20,publicHoliday:10,plannedVacation:0},7:{work:21,publicHoliday:10,plannedVacation:0},
+      8:{work:20,publicHoliday:10,plannedVacation:1},9:{work:20,publicHoliday:10,plannedVacation:0},
+      10:{work:20,publicHoliday:10,plannedVacation:1},11:{work:20,publicHoliday:10,plannedVacation:0},
+      12:{work:22,publicHoliday:9,plannedVacation:0},1:{work:21,publicHoliday:9,plannedVacation:1},
+      2:{work:19,publicHoliday:9,plannedVacation:0},3:{work:21,publicHoliday:10,plannedVacation:0},
+    };
+    const HOLIDAYS = {
+      2026:{1:[1,12],2:[11,23],3:[20],4:[29],5:[3,4,5,6],7:[20],8:[11],9:[21,22],10:[12],11:[3,23],12:[]},
+      2027:{1:[1,11],2:[11,23],3:[22],4:[29],5:[3,4,5],7:[19],8:[11],9:[20,23],10:[11],11:[3,23],12:[]},
+      2028:{1:[1,10],2:[11,23],3:[20],4:[29],5:[3,4,5],7:[17],8:[11],9:[18,22],10:[9],11:[3,23],12:[]},
+      2029:{1:[1,8],2:[12,23],3:[20],4:[30],5:[3,4,5],7:[16],8:[11],9:[17,24],10:[8],11:[3,23],12:[]},
+      2030:{1:[1,14],2:[11,23],3:[20],4:[29],5:[3,4,6],7:[15],8:[12],9:[16,23],10:[14],11:[4,23],12:[]},
+    };
+    const NUM_MEMBERS = 5;
+    const getDaysInMonth = (y,m) => new Date(y,m,0).getDate();
+    const isHoliday = (y,m,d) => (HOLIDAYS[y]?.[m]||[]).includes(d);
+    const isWeekendDate = (date) => date.getDay()===0||date.getDay()===6;
+    const isSpecialDay = (y,m,d) => { const date=new Date(y,m-1,d); return isWeekendDate(date)||isHoliday(y,m,d); };
+
+    function ShiftScheduler() {
+      const [year,setYear]=useState(2026);
+      const [month,setMonth]=useState(4);
+      const [members,setMembers]=useState(["石川","佐倉","利光","粕谷","中沢"]);
+      const [editingIdx,setEditingIdx]=useState(null);
+      const [editingName,setEditingName]=useState("");
+      const [selectedMemberWish,setSelectedMemberWish]=useState(0);
+      const [wishType,setWishType]=useState("wish");
+      const [schedule,setSchedule]=useState({});
+      const [autoPaid,setAutoPaid]=useState([[],[],[],[],[]]);
+      const [warnings,setWarnings]=useState([]);
+      const [prevConsec,setPrevConsec]=useState([0,0,0,0,0]);
+      const [wishDays,setWishDays]=useState({
+        0:{wish:{},paid:{},yukyu:{}},1:{wish:{},paid:{},yukyu:{}},
+        2:{wish:{},paid:{},yukyu:{}},3:{wish:{},paid:{},yukyu:{}},
+        4:{wish:{},paid:{},yukyu:{}},
+      });
+      const [copied,setCopied]=useState(false);
+
+      const days=getDaysInMonth(year,month);
+      const monthData=WORKING_DAYS_STANDARD[month]||{work:0,publicHoliday:0,plannedVacation:0};
+      const targetWorkDays=monthData.work;
+
+      const toggleDay=(memberIdx,day,type)=>{
+        setWishDays(prev=>({...prev,[memberIdx]:{...prev[memberIdx],[type]:{...prev[memberIdx][type],[day]:!prev[memberIdx][type][day]}}}));
+      };
+      const getMemberColor=(idx)=>["bg-blue-100","bg-green-100","bg-yellow-100","bg-purple-100","bg-pink-100"][idx%5];
+      const updateMemberName=(idx,newName)=>{const nm=[...members];nm[idx]=newName||nm[idx];setMembers(nm);setEditingIdx(null);};
+
+      const generateSchedule=()=>{
+        const newWarnings=[];
+        const blocked=Array.from({length:NUM_MEMBERS},(_,i)=>{
+          const set=new Set();
+          for(let d=1;d<=days;d++) if(wishDays[i].wish[d]||wishDays[i].paid[d]||wishDays[i].yukyu[d]) set.add(d);
+          return set;
+        });
+        const yukyuCount=Array.from({length:NUM_MEMBERS},(_,i)=>Object.keys(wishDays[i].yukyu).filter(d=>wishDays[i].yukyu[d]).length);
+        const targetPer=Array.from({length:NUM_MEMBERS},(_,i)=>Math.max(0,targetWorkDays-yukyuCount[i]));
+        const totalSlots=targetPer.reduce((a,b)=>a+b,0);
+        const demand={};let sum=0;
+        for(let d=1;d<=days;d++){demand[d]=isSpecialDay(year,month,d)?4:3;sum+=demand[d];}
+        let guard=0;
+        while(sum>totalSlots&&guard<200){guard++;let reduced=false;
+          for(let d=days;d>=1&&sum>totalSlots;d--) if(isSpecialDay(year,month,d)&&demand[d]===4){demand[d]--;sum--;reduced=true;}
+          if(!reduced) for(let d=days;d>=1&&sum>totalSlots;d--) if(demand[d]===3){demand[d]--;sum--;reduced=true;break;}
+          if(!reduced) break;
+        }
+        guard=0;
+        while(sum<totalSlots&&guard<200){guard++;let increased=false;
+          for(let d=1;d<=days&&sum<totalSlots;d++) if(demand[d]<NUM_MEMBERS){demand[d]++;sum++;increased=true;}
+          if(!increased) break;
+        }
+        const assigned={};for(let d=1;d<=days;d++) assigned[d]=new Set();
+        const workCount=new Array(NUM_MEMBERS).fill(0);
+        const backwardRun=(i,d)=>{let run=0,x=d-1;for(;x>=1;x--){if(assigned[x].has(i))run++;else break;}if(x===0)run+=prevConsec[i]||0;return run;};
+        const forwardRun=(i,d)=>{let run=0;for(let x=d+1;x<=days;x++){if(assigned[x].has(i))run++;else break;}return run;};
+        const runLengthIfAssigned=(i,d)=>backwardRun(i,d)+1+forwardRun(i,d);
+        const makesAlternating=(i,d)=>{const w=(x)=>x>=1&&x<=days&&assigned[x].has(i);const r=(x)=>x>=1&&x<=days&&!assigned[x].has(i);if(d>=5&&w(d-4)&&r(d-3)&&w(d-2)&&r(d-1))return true;return false;};
+        const canAssign=(i,d,maxRun)=>{if(blocked[i].has(d)||assigned[d].has(i)||workCount[i]>=targetPer[i]||runLengthIfAssigned(i,d)>maxRun)return false;return true;};
+        for(let d=1;d<=days;d++){
+          const passes=[{maxRun:3,avoidAlt:true},{maxRun:3,avoidAlt:false},{maxRun:4,avoidAlt:false}];
+          for(const pass of passes){
+            if(assigned[d].size>=demand[d]) break;
+            const cands=[];
+            for(let i=0;i<NUM_MEMBERS;i++){if(!canAssign(i,d,pass.maxRun))continue;if(pass.avoidAlt&&makesAlternating(i,d))continue;cands.push(i);}
+            cands.sort((a,b)=>workCount[a]-workCount[b]);
+            for(const i of cands){if(assigned[d].size>=demand[d])break;assigned[d].add(i);workCount[i]++;}
+          }
+        }
+        for(let i=0;i<NUM_MEMBERS;i++){
+          let guard2=0;
+          while(workCount[i]<targetPer[i]&&guard2<100){
+            guard2++;let placed=false;
+            const dayOrder=Array.from({length:days},(_,k)=>k+1).sort((a,b)=>assigned[a].size-assigned[b].size);
+            for(const maxRun of[3,4]){for(const d of dayOrder){if(canAssign(i,d,maxRun)&&assigned[d].size<NUM_MEMBERS){assigned[d].add(i);workCount[i]++;placed=true;break;}}if(placed)break;}
+            if(!placed) break;
+          }
+          if(workCount[i]<targetPer[i]) newWarnings.push(`${members[i]}：希望休等の制約によりシフト${workCount[i]}日（目標${targetPer[i]}日に不足）`);
+        }
+        const repairDay=(d,targetSize,donorFloor)=>{
+          let guard3=0;
+          while(assigned[d].size<targetSize&&guard3<20){
+            guard3++;let swapped=false;
+            for(let i=0;i<NUM_MEMBERS&&!swapped;i++){
+              if(blocked[i].has(d)||assigned[d].has(i))continue;
+              const xCands=[];
+              for(let x=1;x<=days;x++){if(x===d||!assigned[x].has(i)||assigned[x].size-1<donorFloor)continue;xCands.push(x);}
+              xCands.sort((a,b)=>assigned[b].size-assigned[a].size);
+              for(const x of xCands){assigned[x].delete(i);const ok=runLengthIfAssigned(i,d)<=4;if(ok){assigned[d].add(i);swapped=true;break;}else assigned[x].add(i);}
+            }
+            if(!swapped) break;
+          }
+        };
+        for(let d=1;d<=days;d++){
+          repairDay(d,Math.min(demand[d],3),3);
+          if(assigned[d].size<2) repairDay(d,2,2);
+          if(assigned[d].size===0) newWarnings.push(`${month}月${d}日：出勤者を配置できませんでした`);
+        }
+        for(let i=0;i<NUM_MEMBERS;i++){let run=0;for(let d=1;d<=days;d++){if(assigned[d].has(i)){run++;if(run>=5){assigned[d].delete(i);workCount[i]--;run=0;newWarnings.push(`${members[i]}：5連勤回避のため${d}日を調整`);}}else run=0;}}
+        for(let d=1;d<=days;d++) if(assigned[d].size<2) newWarnings.push(`${month}月${d}日：実出勤${assigned[d].size}名（要確認）`);
+        const SAKURA_IDX=1,RANK={early:0,middle:1,late:2};
+        const earlyCount=new Array(NUM_MEMBERS).fill(0),lateCount=new Array(NUM_MEMBERS).fill(0);
+        const newSchedule={},lastShift=new Array(NUM_MEMBERS).fill(null);
+        for(let d=1;d<=days;d++){
+          newSchedule[d]={early:[],middle:[],late:[]};
+          const todays=Array.from(assigned[d]);
+          const minRank={};for(const i of todays) minRank[i]=lastShift[i]===null?0:RANK[lastShift[i]];
+          const pickedSet=new Set();
+          let earlyPick;
+          if(todays.includes(SAKURA_IDX)&&minRank[SAKURA_IDX]===0) earlyPick=SAKURA_IDX;
+          else{const cands=todays.filter(i=>minRank[i]===0&&i!==SAKURA_IDX);if(cands.length>0)earlyPick=[...cands].sort((a,b)=>earlyCount[a]!==earlyCount[b]?earlyCount[a]-earlyCount[b]:lateCount[b]-lateCount[a])[0];if(earlyPick===undefined&&todays.length>0)earlyPick=[...todays].sort((a,b)=>minRank[a]-minRank[b]||earlyCount[a]-earlyCount[b])[0];}
+          if(earlyPick!==undefined){newSchedule[d].early.push(earlyPick);earlyCount[earlyPick]++;pickedSet.add(earlyPick);}
+          const rest=todays.filter(i=>!pickedSet.has(i));
+          let middlePick;
+          const midCands=rest.filter(i=>minRank[i]<=1);
+          if(midCands.length>0)middlePick=[...midCands].sort((a,b)=>lateCount[b]-lateCount[a])[0];else if(rest.length>0)middlePick=rest[0];
+          if(middlePick!==undefined){newSchedule[d].middle.push(middlePick);pickedSet.add(middlePick);}
+          const lateMembers=todays.filter(i=>!pickedSet.has(i)).sort((a,b)=>lateCount[a]-lateCount[b]);
+          for(const i of lateMembers){newSchedule[d].late.push(i);lateCount[i]++;}
+          const newLast=new Array(NUM_MEMBERS).fill(null);
+          for(const i of newSchedule[d].early)newLast[i]="early";for(const i of newSchedule[d].middle)newLast[i]="middle";for(const i of newSchedule[d].late)newLast[i]="late";
+          for(let i=0;i<NUM_MEMBERS;i++)lastShift[i]=newLast[i];
+        }
+        const newAutoPaid=[[],[],[],[],[]];
+        if(monthData.plannedVacation>0){
+          for(let i=0;i<NUM_MEMBERS;i++){
+            const specified=Object.keys(wishDays[i].paid).filter(d=>wishDays[i].paid[d]).length;
+            let need=monthData.plannedVacation-specified;if(need<=0)continue;
+            for(let d=1;d<=days&&need>0;d++) if(!assigned[d].has(i)&&!wishDays[i].wish[d]&&!wishDays[i].paid[d]&&!wishDays[i].yukyu[d]){newAutoPaid[i].push(d);need--;}
+          }
+        }
+        setSchedule(newSchedule);setAutoPaid(newAutoPaid);setWarnings(newWarnings);
+      };
+
+      const buildExportRows=()=>{
+        const wdn=["日","月","火","水","木","金","土"];
+        const hd=["メンバー"],hw=[""];
+        for(let d=1;d<=days;d++){const date=new Date(year,month-1,d);hd.push(`${d}`);hw.push(wdn[date.getDay()]+(isHoliday(year,month,d)?"祝":""));}
+        hd.push("出勤","内有休","休み","希望休","計画休");hw.push("","","","","");
+        const rows=[hd,hw];
+        members.forEach((member,idx)=>{
+          const row=[member];let wc=0,yc=0;
+          for(let d=1;d<=days;d++){
+            let cell="";
+            if(schedule[d]?.early.includes(idx)){cell="早";wc++;}else if(schedule[d]?.middle.includes(idx)){cell="中";wc++;}else if(schedule[d]?.late.includes(idx)){cell="遅";wc++;}
+            else if(wishDays[idx].yukyu[d]){cell="有";wc++;yc++;}else if(wishDays[idx].wish[d])cell="希望休";else if(wishDays[idx].paid[d])cell="計画休";else if(autoPaid[idx]?.includes(d))cell="計画休";else cell="公休";
+            row.push(cell);
+          }
+          const wishCount=Object.keys(wishDays[idx].wish).filter(d=>wishDays[idx].wish[d]).length;
+          const paidCount=Object.keys(wishDays[idx].paid).filter(d=>wishDays[idx].paid[d]).length+(autoPaid[idx]?.length||0);
+          row.push(wc,yc,days-wc,wishCount,paidCount);rows.push(row);
+        });
+        const totalRow=["人数"];
+        for(let d=1;d<=days;d++) totalRow.push((schedule[d]?.early.length||0)+(schedule[d]?.middle.length||0)+(schedule[d]?.late.length||0));
+        totalRow.push("","","","","");rows.push(totalRow);return rows;
+      };
+
+      const exportToExcel=()=>{
+        const tsv=buildExportRows().map(r=>r.join("\t")).join("\n");
+        const fallback=()=>{const ta=document.createElement("textarea");ta.value=tsv;document.body.appendChild(ta);ta.select();document.execCommand("copy");document.body.removeChild(ta);setCopied(true);setTimeout(()=>setCopied(false),3000);};
+        if(navigator.clipboard?.writeText) navigator.clipboard.writeText(tsv).then(()=>{setCopied(true);setTimeout(()=>setCopied(false),3000);}).catch(fallback);else fallback();
+      };
+
+      const downloadExcel=()=>{
+        const rows=buildExportRows();
+        const ws=XLSX.utils.aoa_to_sheet(rows);
+        ws["!cols"]=[{wch:10},...Array.from({length:days},()=>({wch:6})),{wch:6},{wch:6},{wch:7},{wch:7}];
+        const wb=XLSX.utils.book_new();XLSX.utils.book_append_sheet(wb,ws,`${year}年${month}月`);
+        try{XLSX.writeFile(wb,`シフト_${year}年${month}月.xlsx`);}
+        catch(e){const wbout=XLSX.write(wb,{bookType:"xlsx",type:"array"});const blob=new Blob([wbout],{type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"});const url=URL.createObjectURL(blob);const a=document.createElement("a");a.href=url;a.download=`シフト_${year}年${month}月.xlsx`;document.body.appendChild(a);a.click();document.body.removeChild(a);setTimeout(()=>URL.revokeObjectURL(url),1000);}
+      };
+
+      const hasSchedule=Object.keys(schedule).length>0;
+
+      return (
+        <div className="min-h-screen bg-slate-100 p-3 pb-8">
+          <div className="max-w-full mx-auto space-y-3">
+            <h1 className="text-xl font-bold text-slate-800 pt-2">📅 シフト自動作成</h1>
+
+            {/* 年月 */}
+            <div className="bg-white rounded-xl shadow p-3 flex items-center gap-3 flex-wrap">
+              <div className="flex items-center gap-2">
+                <button onClick={()=>year>2026&&setYear(year-1)} className="w-10 h-10 bg-slate-200 rounded-lg font-bold text-lg flex items-center justify-center">◀</button>
+                <span className="font-bold text-lg w-16 text-center">{year}年</span>
+                <button onClick={()=>year<2030&&setYear(year+1)} className="w-10 h-10 bg-slate-200 rounded-lg font-bold text-lg flex items-center justify-center">▶</button>
+              </div>
+              <div className="flex items-center gap-2">
+                <button onClick={()=>setMonth(month===1?12:month-1)} className="w-10 h-10 bg-slate-200 rounded-lg font-bold text-lg flex items-center justify-center">◀</button>
+                <span className="font-bold text-lg w-10 text-center">{month}月</span>
+                <button onClick={()=>setMonth(month===12?1:month+1)} className="w-10 h-10 bg-slate-200 rounded-lg font-bold text-lg flex items-center justify-center">▶</button>
+              </div>
+              <div className="text-xs text-slate-500">出勤{monthData.work}日 / 公休{monthData.publicHoliday}日 / 計画休{monthData.plannedVacation}日</div>
+            </div>
+
+            {/* メンバー */}
+            <div className="bg-white rounded-xl shadow p-3">
+              <h2 className="font-bold text-slate-700 mb-2 text-sm">👥 メンバー（タップで名前編集）</h2>
+              <div className="flex gap-2 flex-wrap">
+                {members.map((member,idx)=>(
+                  <div key={idx}>
+                    {editingIdx===idx?(
+                      <div className="flex gap-1">
+                        <input value={editingName} onChange={e=>setEditingName(e.target.value)}
+                          onKeyDown={e=>e.key==="Enter"&&updateMemberName(idx,editingName)}
+                          className="border rounded-lg px-2 py-2 w-24 text-base" autoFocus />
+                        <button onClick={()=>updateMemberName(idx,editingName)} className="px-3 py-2 bg-green-500 text-white rounded-lg font-bold">保存</button>
+                      </div>
+                    ):(
+                      <div onClick={()=>{setEditingIdx(idx);setEditingName(member);}} className={`px-4 py-2 rounded-lg font-semibold ${getMemberColor(idx)}`}>{member}</div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* 前月連勤 */}
+            <div className="bg-white rounded-xl shadow p-3">
+              <h2 className="font-bold text-slate-700 mb-1 text-sm">🔁 前月末からの連勤数</h2>
+              <p className="text-xs text-slate-500 mb-2">前月末から続いている連勤日数</p>
+              <div className="flex gap-2 flex-wrap">
+                {members.map((member,idx)=>(
+                  <div key={idx} className={`px-3 py-2 rounded-lg ${getMemberColor(idx)} flex items-center gap-2`}>
+                    <span className="font-semibold text-sm">{member}</span>
+                    <input type="number" min={0} max={4} value={prevConsec[idx]}
+                      onChange={e=>{const v=Math.max(0,Math.min(4,parseInt(e.target.value)||0));const next=[...prevConsec];next[idx]=v;setPrevConsec(next);}}
+                      className="w-12 border rounded-lg px-1 py-1 text-center font-bold text-base" />
+                    <span className="text-xs text-slate-600">連勤</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* 休み設定 */}
+            <div className="bg-white rounded-xl shadow p-3">
+              <h2 className="font-bold text-slate-700 mb-2 text-sm">🗓️ 休み設定</h2>
+              <div className="flex gap-2 mb-3 flex-wrap">
+                {members.map((member,idx)=>(
+                  <button key={idx} onClick={()=>setSelectedMemberWish(idx)}
+                    className={`px-3 py-2 rounded-lg font-semibold text-sm ${getMemberColor(idx)} ${selectedMemberWish===idx?"ring-2 ring-slate-800":"opacity-60"}`}>{member}</button>
+                ))}
+              </div>
+              <div className="flex gap-2 mb-3 flex-wrap">
+                <button onClick={()=>setWishType("wish")} className={`px-4 py-2 rounded-lg font-semibold text-sm ${wishType==="wish"?"bg-red-500 text-white":"bg-slate-200"}`}>希望休</button>
+                {monthData.plannedVacation>0&&<button onClick={()=>setWishType("paid")} className={`px-4 py-2 rounded-lg font-semibold text-sm ${wishType==="paid"?"bg-blue-500 text-white":"bg-slate-200"}`}>計画有給({monthData.plannedVacation}日)</button>}
+                <button onClick={()=>setWishType("yukyu")} className={`px-4 py-2 rounded-lg font-semibold text-sm ${wishType==="yukyu"?"bg-sky-500 text-white":"bg-slate-200"}`}>有休</button>
+              </div>
+              {wishType==="yukyu"&&<p className="text-xs text-sky-700 mb-2">※有休は出勤日扱いです</p>}
+              <div className="grid grid-cols-7 gap-1">
+                {Array.from({length:days},(_,i)=>i+1).map(day=>{
+                  const isWish=wishDays[selectedMemberWish].wish[day];
+                  const isPaid=wishDays[selectedMemberWish].paid[day];
+                  const isYukyu=wishDays[selectedMemberWish].yukyu[day];
+                  const date=new Date(year,month-1,day);
+                  const handleClick=()=>{
+                    if(wishType==="paid"){if(isPaid)toggleDay(selectedMemberWish,day,"paid");else{const nw={...wishDays};nw[selectedMemberWish]={...nw[selectedMemberWish],paid:{[day]:true}};setWishDays(nw);}}
+                    else if(wishType==="yukyu")toggleDay(selectedMemberWish,day,"yukyu");
+                    else toggleDay(selectedMemberWish,day,"wish");
+                  };
+                  return(
+                    <button key={day} onClick={handleClick}
+                      className={`py-3 rounded-lg font-semibold text-sm ${wishType==="wish"&&isWish?"bg-red-500 text-white":wishType==="paid"&&isPaid?"bg-blue-500 text-white":wishType==="yukyu"&&isYukyu?"bg-sky-500 text-white":isWish?"bg-red-200":isPaid?"bg-blue-200":isYukyu?"bg-sky-200":isHoliday(year,month,day)?"bg-purple-100":isWeekendDate(date)?"bg-orange-100":"bg-slate-200"}`}>
+                      {day}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-xs text-slate-500 mt-2">赤=希望休　水=有休　紫=祝日　橙=土日</p>
+            </div>
+
+            {/* 生成ボタン */}
+            <button onClick={generateSchedule}
+              className="w-full py-4 bg-blue-600 text-white font-bold rounded-xl text-base shadow">
+              🔄 シフトを自動生成（1人あたり{targetWorkDays}日）
+            </button>
+
+            {/* 警告 */}
+            {warnings.length>0&&(
+              <div className="bg-amber-50 border border-amber-300 rounded-xl p-3 text-sm text-amber-800 space-y-1">
+                {warnings.map((w,i)=><div key={i}>⚠️ {w}</div>)}
+              </div>
+            )}
+
+            {/* シフト表 */}
+            {hasSchedule&&(
+              <div className="bg-white rounded-xl shadow p-3">
+                <h2 className="text-base font-bold text-slate-800 mb-2">📊 {year}年{month}月のシフト</h2>
+                <div className="flex gap-2 mb-3 flex-wrap">
+                  <button onClick={exportToExcel} className={`px-3 py-2 font-bold rounded-lg text-sm text-white ${copied?"bg-emerald-500":"bg-green-600"}`}>
+                    📋 {copied?"コピー済":"Excel用コピー"}
+                  </button>
+                  <button onClick={downloadExcel} className="px-3 py-2 bg-blue-600 text-white font-bold rounded-lg text-sm">
+                    ⬇️ Excelダウンロード
+                  </button>
+                </div>
+                <div className="text-xs text-slate-500 mb-2">早=9:45　中=11:00　遅=12:30</div>
+                <div style={{overflowX:"auto",WebkitOverflowScrolling:"touch"}}>
+                  <table className="border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-slate-200">
+                        <td className="border px-2 py-1 font-bold" style={{minWidth:"52px",position:"sticky",left:0,background:"#e2e8f0",zIndex:1}}>名前</td>
+                        {Array.from({length:days},(_,i)=>i+1).map(day=>{
+                          const date=new Date(year,month-1,day);
+                          const wd=["日","月","火","水","木","金","土"][date.getDay()];
+                          return(
+                            <td key={day} className={`border p-1 text-center font-bold ${isHoliday(year,month,day)?"bg-purple-100":isWeekendDate(date)?"bg-orange-100":""}`} style={{minWidth:"28px"}}>
+                              <div>{day}</div><div className="text-xs">{wd}</div>
+                            </td>
+                          );
+                        })}
+                        <td className="border p-1 font-bold text-center" style={{minWidth:"44px"}}>計</td>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {members.map((member,idx)=>{
+                        const sc=Array.from({length:days},(_,i)=>i+1).filter(d=>schedule[d]?.early.includes(idx)||schedule[d]?.middle.includes(idx)||schedule[d]?.late.includes(idx)).length;
+                        const yc=Object.keys(wishDays[idx].yukyu).filter(d=>wishDays[idx].yukyu[d]).length;
+                        const wc=sc+yc;
+                        return(
+                          <tr key={idx} className={getMemberColor(idx)}>
+                            <td className={`border p-1 font-bold text-center whitespace-nowrap ${getMemberColor(idx)}`} style={{position:"sticky",left:0,zIndex:1}}>{member}</td>
+                            {Array.from({length:days},(_,i)=>i+1).map(day=>{
+                              let content="",cls="bg-white text-slate-800";
+                              if(schedule[day]?.early.includes(idx))content="早";
+                              else if(schedule[day]?.middle.includes(idx))content="中";
+                              else if(schedule[day]?.late.includes(idx))content="遅";
+                              else if(wishDays[idx].yukyu[day]){content="有";cls="bg-sky-100 text-sky-700";}
+                              else if(wishDays[idx].wish[day]){content="希";cls="bg-red-100 text-red-700";}
+                              else if(wishDays[idx].paid[day]){content="計";cls="bg-yellow-100 text-yellow-800";}
+                              else if(autoPaid[idx]?.includes(day)){content="計";cls="bg-green-100 text-green-700";}
+                              else{content="休";cls="bg-green-100 text-green-700";}
+                              return <td key={day} className={`border p-1 text-center font-semibold ${cls}`}>{content}</td>;
+                            })}
+                            <td className="border p-1 text-center bg-slate-50 whitespace-nowrap">
+                              <div className="font-bold">{wc}日</div>
+                              {yc>0&&<div className="text-sky-600 text-xs">有{yc}</div>}
+                              <div className="text-xs">休{days-wc}</div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                      <tr className="bg-slate-200 font-bold">
+                        <td className="border p-1 text-center" style={{position:"sticky",left:0,background:"#e2e8f0",zIndex:1}}>人数</td>
+                        {Array.from({length:days},(_,i)=>i+1).map(day=>{
+                          const total=(schedule[day]?.early.length||0)+(schedule[day]?.middle.length||0)+(schedule[day]?.late.length||0);
+                          return <td key={day} className={`border p-1 text-center ${total<3?"bg-red-200 text-red-800":""}`}>{total}</td>;
+                        })}
+                        <td className="border p-1"></td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById("root")).render(<ShiftScheduler />);
+  </script>
+</body>
+</html>
